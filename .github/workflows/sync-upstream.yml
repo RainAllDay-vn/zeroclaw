@@ -1,0 +1,73 @@
+name: Sync Upstream
+
+# Note: Upstream zeroclaw-labs/zeroclaw uses `master` as its default branch.
+# GitHub Actions `schedule` triggers only run on the repository's default
+# branch (`master`), whereas `workflow_dispatch` can also be invoked manually
+# against this branch.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  FORK_BRANCH: master
+  CUSTOM_BRANCH: custom/discord-cron-sync
+
+jobs:
+  sync:
+    name: Sync upstream master and open sync PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Sync upstream default branch into fork master
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${GITHUB_REPOSITORY}/merge-upstream" \
+            -f branch="${FORK_BRANCH}"
+
+      - name: Open PR from master into custom/discord-cron-sync if ahead
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ahead_by="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${CUSTOM_BRANCH}...${FORK_BRANCH}" --jq '.ahead_by')"
+          echo "Commits in ${FORK_BRANCH} ahead of ${CUSTOM_BRANCH}: ${ahead_by}"
+
+          if [ "${ahead_by}" -eq 0 ]; then
+            echo "${CUSTOM_BRANCH} is already up to date with ${FORK_BRANCH}; skipping PR."
+            exit 0
+          fi
+
+          existing_pr="$(gh pr list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base "${CUSTOM_BRANCH}" \
+            --head "${FORK_BRANCH}" \
+            --state open \
+            --json url \
+            --jq '.[0].url // ""')"
+
+          if [ -n "${existing_pr}" ]; then
+            echo "Open sync PR already exists: ${existing_pr}"
+            exit 0
+          fi
+
+          gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base "${CUSTOM_BRANCH}" \
+            --head "${FORK_BRANCH}" \
+            --title "chore: sync upstream ${FORK_BRANCH} into ${CUSTOM_BRANCH}" \
+            --body "Automated sync of \`${FORK_BRANCH}\` (from \`zeroclaw-labs/zeroclaw\`) into \`${CUSTOM_BRANCH}\`. Review and merge manually; never force-merged."
