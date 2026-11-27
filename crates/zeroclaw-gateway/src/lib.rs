@@ -2759,6 +2759,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/cli-tools", get(api::handle_api_cli_tools))
         .route("/api/channels", get(api::handle_api_channels))
         .route(
+            "/api/channels/discord/inject",
+            post(api::handle_api_discord_inject),
+        )
+        .route(
             "/api/channels/{channel}/relink",
             post(api::handle_api_channel_relink),
         )

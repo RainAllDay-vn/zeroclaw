@@ -1554,6 +1554,125 @@ pub async fn handle_api_tuis(
     Json(serde_json::json!({ "tuis": tuis })).into_response()
 }
 
+/// Request payload for `POST /api/channels/discord/inject`.
+#[derive(Debug, Deserialize)]
+pub struct DiscordInjectRequest {
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub sender: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub thread_ts: Option<String>,
+}
+
+/// POST /api/channels/discord/inject — enqueue a synthetic inbound message
+/// into the live Discord orchestrator lane without posting the trigger prompt
+/// visibly into Discord.
+pub async fn handle_api_discord_inject(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<DiscordInjectRequest>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+
+    let Json(body) = match payload {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Invalid JSON payload: {err}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let alias = body.alias.trim().to_string();
+    let channel_id = body.channel_id.trim().to_string();
+    let sender = body.sender.trim().to_string();
+    if alias.is_empty()
+        || channel_id.is_empty()
+        || sender.is_empty()
+        || body.message.trim().is_empty()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "alias, channel_id, sender, and message must all be non-empty"
+            })),
+        )
+            .into_response();
+    }
+
+    let thread_ts = body
+        .thread_ts
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let config = state.config.read().clone();
+    let discord_enabled = config
+        .channels
+        .discord
+        .get(&alias)
+        .is_some_and(|cfg| cfg.enabled);
+    if !discord_enabled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("Discord channel 'discord.{alias}' is not configured or enabled")
+            })),
+        )
+            .into_response();
+    }
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let msg = zeroclaw_api::channel::ChannelMessage {
+        id: format!("discord_inject_{}", uuid::Uuid::new_v4()),
+        sender,
+        reply_target: channel_id,
+        content: body.message,
+        channel: "discord".to_string(),
+        channel_alias: Some(alias),
+        timestamp,
+        interruption_scope_id: thread_ts.clone(),
+        thread_ts,
+        explicitly_addressed: true,
+        conversation_scope: zeroclaw_api::channel::ChannelConversationScope::Sender,
+        ..Default::default()
+    };
+
+    match zeroclaw_channels::orchestrator::inject_channel_message(msg).await {
+        Ok(session_key) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "status": "queued",
+                "session_key": session_key,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
 fn compiled_readiness_key_for_alias<'a>(config: &'a Config, info: &'a ChannelAliasInfo) -> &'a str {
     if info.channel_type == "whatsapp"
         && config
@@ -6556,6 +6675,170 @@ pub(crate) mod tests {
                 .body(axum::body::Body::empty())
                 .unwrap();
             assert_eq!(status_of(router, req).await, StatusCode::OK);
+        }
+    }
+
+    mod discord_inject_tests {
+        use super::*;
+        use tower::ServiceExt;
+
+        const TOKEN: &str = "discord-inject-test-token";
+        static DISCORD_INJECT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        fn discord_config(enabled: bool) -> zeroclaw_config::schema::Config {
+            let mut config = zeroclaw_config::schema::Config::default();
+            let dc = zeroclaw_config::schema::DiscordConfig {
+                enabled,
+                ..Default::default()
+            };
+            config.channels.discord.insert("main".to_string(), dc);
+            config
+        }
+
+        fn paired_discord_state(enabled: bool) -> AppState {
+            let mut state = test_state(discord_config(enabled));
+            state.pairing = Arc::new(PairingGuard::new(
+                true,
+                &[TOKEN.to_string()],
+                zeroclaw_config::pairing::PairingCodePolicy::default(),
+            ));
+            state
+        }
+
+        fn inject_router(state: AppState) -> axum::Router {
+            axum::Router::new()
+                .route(
+                    "/api/channels/discord/inject",
+                    axum::routing::post(handle_api_discord_inject),
+                )
+                .with_state(state)
+        }
+
+        #[tokio::test]
+        async fn discord_inject_rejects_missing_or_invalid_bearer_token() {
+            let app = inject_router(paired_discord_state(true));
+            let body = r#"{"alias":"main","channel_id":"1475106900046647477","sender":"1435641498736660562","message":"hello"}"#;
+
+            let unauth_req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/channels/discord/inject")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let unauth_res = app.clone().oneshot(unauth_req).await.unwrap();
+            assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+
+            let bad_req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/channels/discord/inject")
+                .header("authorization", "Bearer wrong-token")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let bad_res = app.oneshot(bad_req).await.unwrap();
+            assert_eq!(bad_res.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn discord_inject_rejects_empty_or_invalid_payloads_with_400() {
+            let app = inject_router(paired_discord_state(true));
+            for invalid_body in [
+                "{not-json",
+                r#"{"alias":"main","channel_id":"1475106900046647477","sender":"1435641498736660562"}"#,
+                r#"{"alias":"main","channel_id":"1475106900046647477","sender":"1435641498736660562","message":"   "}"#,
+                r#"{"alias":"","channel_id":"1475106900046647477","sender":"1435641498736660562","message":"hi"}"#,
+                r#"{"alias":"main","channel_id":"","sender":"1435641498736660562","message":"hi"}"#,
+                r#"{"alias":"main","channel_id":"1475106900046647477","sender":"","message":"hi"}"#,
+            ] {
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/channels/discord/inject")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(invalid_body))
+                    .unwrap();
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(
+                    res.status(),
+                    StatusCode::BAD_REQUEST,
+                    "expected 400 for body {invalid_body}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn discord_inject_returns_503_when_disabled_or_orchestrator_not_running() {
+            let _lock = DISCORD_INJECT_TEST_LOCK.lock().await;
+            let body = r#"{"alias":"main","channel_id":"1475106900046647477","sender":"1435641498736660562","message":"hello"}"#;
+
+            // 1. Disabled in config -> 503
+            let disabled_app = inject_router(paired_discord_state(false));
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/channels/discord/inject")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let res = disabled_app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            // 2. Enabled in config, orchestrator not running -> 503
+            let enabled_app = inject_router(paired_discord_state(true));
+            let req2 = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/channels/discord/inject")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let res2 = enabled_app.oneshot(req2).await.unwrap();
+            assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        #[tokio::test]
+        async fn discord_inject_queues_synthetic_message_and_returns_session_key() {
+            let _lock = DISCORD_INJECT_TEST_LOCK.lock().await;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let _guard = zeroclaw_channels::orchestrator::publish_channel_ingress_for_test(
+                tx,
+                ["discord.main".to_string()],
+            );
+
+            let app = inject_router(paired_discord_state(true));
+            let body = r#"{"alias":"main","channel_id":"1475106900046647477","sender":"1435641498736660562","message":"Run daily sync"}"#;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/channels/discord/inject")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::ACCEPTED);
+
+            let json = response_json(res).await;
+            assert_eq!(json["status"], "queued");
+            assert_eq!(
+                json["session_key"],
+                "discord_main_1475106900046647477_1435641498736660562"
+            );
+
+            let queued = rx
+                .try_recv()
+                .expect("message must be queued on channel lane");
+            assert!(queued.id.starts_with("discord_inject_"));
+            assert_eq!(queued.channel, "discord");
+            assert_eq!(queued.channel_alias.as_deref(), Some("main"));
+            assert_eq!(queued.reply_target, "1475106900046647477");
+            assert_eq!(queued.sender, "1435641498736660562");
+            assert_eq!(queued.content, "Run daily sync");
+            assert!(queued.explicitly_addressed);
+            assert!(!queued.passive_context);
+            assert_eq!(
+                queued.conversation_scope,
+                zeroclaw_api::channel::ChannelConversationScope::Sender
+            );
         }
     }
 }

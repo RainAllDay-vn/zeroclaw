@@ -175,6 +175,129 @@ impl Drop for CronChannelRegistryLease {
     }
 }
 
+struct LiveChannelIngress {
+    tx: tokio::sync::mpsc::WeakSender<zeroclaw_api::channel::ChannelMessage>,
+    active_channels: HashSet<String>,
+}
+
+/// Live inbound queue handle published by `start_channels` so the gateway can
+/// inject synthetic channel messages into the active orchestrator lane.
+static LIVE_CHANNEL_INGRESS: std::sync::RwLock<Option<Arc<LiveChannelIngress>>> =
+    std::sync::RwLock::new(None);
+
+struct ChannelIngressLease {
+    published: Arc<LiveChannelIngress>,
+}
+
+impl Drop for ChannelIngressLease {
+    fn drop(&mut self) {
+        let mut current = LIVE_CHANNEL_INGRESS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if current
+            .as_ref()
+            .is_some_and(|ingress| Arc::ptr_eq(ingress, &self.published))
+        {
+            *current = None;
+        }
+    }
+}
+
+/// Guard returned by [`publish_channel_ingress_for_test`] that revokes the
+/// test ingress registration on drop.
+pub struct ChannelIngressTestGuard {
+    _lease: ChannelIngressLease,
+    _keep_tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+}
+
+/// Error returned when injecting a synthetic message into the live channel
+/// orchestrator fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelInjectError {
+    NotRunning,
+    ChannelInactive { channel_key: String },
+    QueueClosed,
+}
+
+impl std::fmt::Display for ChannelInjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => write!(f, "channel orchestrator is not running"),
+            Self::ChannelInactive { channel_key } => {
+                write!(
+                    f,
+                    "channel '{channel_key}' is not active in the running orchestrator"
+                )
+            }
+            Self::QueueClosed => write!(f, "channel orchestrator queue is closed"),
+        }
+    }
+}
+
+impl std::error::Error for ChannelInjectError {}
+
+fn publish_live_channel_ingress(
+    tx: &tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+    configured: &[ConfiguredChannel],
+) -> ChannelIngressLease {
+    let active_channels: HashSet<String> = configured_channel_map(configured).into_keys().collect();
+    let published = Arc::new(LiveChannelIngress {
+        tx: tx.downgrade(),
+        active_channels,
+    });
+    *LIVE_CHANNEL_INGRESS
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&published));
+    ChannelIngressLease { published }
+}
+
+/// Register a synthetic channel ingress queue for gateway tests and return a
+/// guard that clears it on drop.
+pub fn publish_channel_ingress_for_test(
+    tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+    active_channels: impl IntoIterator<Item = String>,
+) -> ChannelIngressTestGuard {
+    let published = Arc::new(LiveChannelIngress {
+        tx: tx.downgrade(),
+        active_channels: active_channels.into_iter().collect(),
+    });
+    *LIVE_CHANNEL_INGRESS
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&published));
+    ChannelIngressTestGuard {
+        _lease: ChannelIngressLease { published },
+        _keep_tx: tx,
+    }
+}
+
+/// Enqueue a synthetic inbound [`ChannelMessage`] into the live channel
+/// orchestrator pipeline and return its computed conversation `session_key`.
+pub async fn inject_channel_message(
+    msg: zeroclaw_api::channel::ChannelMessage,
+) -> Result<String, ChannelInjectError> {
+    let ingress = LIVE_CHANNEL_INGRESS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(ChannelInjectError::NotRunning)?;
+
+    let channel_key = composite_channel_key(&msg.channel, msg.channel_alias.as_deref());
+    if !ingress.active_channels.contains(&channel_key) {
+        return Err(ChannelInjectError::ChannelInactive { channel_key });
+    }
+
+    let sender = ingress
+        .tx
+        .upgrade()
+        .ok_or(ChannelInjectError::QueueClosed)?;
+    let session_key = conversation_history_key(&msg);
+    sender
+        .send(msg)
+        .await
+        .map_err(|_| ChannelInjectError::QueueClosed)?;
+    Ok(session_key)
+}
+
 /// Observer wrapper that forwards tool-call events to a channel sender
 /// for real-time threaded notifications.
 struct ChannelNotifyObserver {
@@ -9087,6 +9210,9 @@ fn resolve_channel_ack_reactions(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> bool {
+    if msg.id.starts_with("discord_inject_") {
+        return false;
+    }
     let Some(ref alias) = msg.channel_alias else {
         return ctx.ack_reactions;
     };
@@ -17945,6 +18071,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         prepare_supervised_channel(&cc.channel, &cancel);
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(100);
+    let channel_ingress_lease = publish_live_channel_ingress(&tx, &prepared_channels);
     let listener_handles: Vec<_> = prepared_channels
         .iter()
         .map(|cc| {
@@ -17981,6 +18108,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     for h in listener_handles {
         let _ = h.await;
     }
+    drop(channel_ingress_lease);
     drop(cron_channel_registry_lease);
     drop(conversation_owner_leases);
 
@@ -51454,6 +51582,261 @@ This is an example JSON object for profile settings."#;
             .expect("dispatch loop must not wait for every sender to drop")
             .expect("dispatch loop task must join cleanly");
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn inject_channel_message_routes_discord_lane_and_persists_sessions_db_and_history() {
+        static INJECT_DISPATCH_TEST_LOCK: tokio::sync::Mutex<()> =
+            tokio::sync::Mutex::const_new(());
+        let _lock = INJECT_DISPATCH_TEST_LOCK.lock().await;
+
+        struct HistoryCapturingProvider {
+            calls: tokio::sync::Mutex<Vec<Vec<ChatMessage>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for HistoryCapturingProvider {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("unused".to_string())
+            }
+
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                let mut calls = self.calls.lock().await;
+                calls.push(messages.to_vec());
+                Ok(format!("reply-{}", calls.len()))
+            }
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for HistoryCapturingProvider {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Provider(
+                    ::zeroclaw_api::attribution::ProviderKind::Model(
+                        ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "HistoryCapturingProvider"
+            }
+        }
+
+        struct DiscordMockChannel {
+            sent: tokio::sync::Mutex<Vec<SendMessage>>,
+            reactions: AtomicUsize,
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for DiscordMockChannel {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Channel(
+                    ::zeroclaw_api::attribution::ChannelKind::Webhook,
+                )
+            }
+            fn alias(&self) -> &str {
+                "main"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Channel for DiscordMockChannel {
+            fn name(&self) -> &str {
+                "discord"
+            }
+            async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+                self.sent.lock().await.push(message.clone());
+                Ok(())
+            }
+            async fn listen(
+                &self,
+                _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn add_reaction(
+                &self,
+                _channel_id: &str,
+                _message_id: &str,
+                _emoji: &str,
+            ) -> anyhow::Result<()> {
+                self.reactions.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let session_store = zeroclaw_infra::make_session_backend(tmp.path(), "sqlite").unwrap();
+        let discord_channel = Arc::new(DiscordMockChannel {
+            sent: tokio::sync::Mutex::new(Vec::new()),
+            reactions: AtomicUsize::new(0),
+        });
+        let provider = Arc::new(HistoryCapturingProvider {
+            calls: tokio::sync::Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = zeroclaw_config::schema::Config::default();
+        cfg.channels.debounce_ms = 0;
+        let mut agent_cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+        agent_cfg.precheck.enabled = false;
+
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            discord_channel.clone(),
+            provider.clone(),
+            cfg,
+            agent_cfg,
+            "test-provider",
+            None,
+        );
+        {
+            let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+            let mut map = HashMap::new();
+            map.insert(
+                "discord.main".to_string(),
+                Arc::clone(&discord_channel) as Arc<dyn Channel>,
+            );
+            ctx_mut.channels_by_name = Arc::new(map);
+            ctx_mut.session_store = Some(Arc::clone(&session_store));
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let _guard = publish_channel_ingress_for_test(tx.clone(), ["discord.main".to_string()]);
+        let cancel = CancellationToken::new();
+        let dispatch_cancel = cancel.clone();
+        let router = AgentRouter::single(Arc::clone(&ctx));
+        let dispatch_handle = zeroclaw_spawn::spawn!(run_message_dispatch_loop_until_cancelled(
+            rx,
+            router,
+            2,
+            dispatch_cancel,
+        ));
+
+        let injected = ChannelMessage {
+            id: format!("discord_inject_{}", uuid::Uuid::new_v4()),
+            sender: "1435641498736660562".to_string(),
+            reply_target: "1475106900046647477".to_string(),
+            content: "Synthetic cron trigger".to_string(),
+            channel: "discord".to_string(),
+            channel_alias: Some("main".to_string()),
+            explicitly_addressed: true,
+            conversation_scope: zeroclaw_api::channel::ChannelConversationScope::Sender,
+            ..Default::default()
+        };
+        let expected_key = "discord_main_1475106900046647477_1435641498736660562";
+        let session_key = inject_channel_message(injected)
+            .await
+            .expect("inject_channel_message must succeed");
+        assert_eq!(session_key, expected_key);
+
+        // Wait for assistant reply delivery to Discord channel.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !discord_channel.sent.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("assistant reply must be delivered to Discord");
+
+        {
+            let sent = discord_channel.sent.lock().await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].recipient, "1475106900046647477");
+            assert_eq!(sent[0].content, "reply-1");
+        }
+        assert_eq!(
+            discord_channel.reactions.load(Ordering::SeqCst),
+            0,
+            "synthetic discord_inject_* messages must skip ack reactions"
+        );
+
+        // Verify persistence in live conversation_histories and sessions.db.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let in_mem = ctx
+                    .conversation_histories
+                    .lock()
+                    .unwrap()
+                    .get(expected_key)
+                    .map(|h| h.len())
+                    .unwrap_or(0);
+                let in_db = session_store.load(expected_key).len();
+                if in_mem >= 2 && in_db >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("injected prompt and reply must persist in memory and sessions.db");
+
+        let db_msgs = session_store.load(expected_key);
+        assert!(
+            db_msgs
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains("Synthetic cron trigger")),
+            "sessions.db must contain injected user prompt: {db_msgs:?}"
+        );
+        assert!(
+            db_msgs
+                .iter()
+                .any(|m| m.role == "assistant" && m.content == "reply-1"),
+            "sessions.db must contain assistant reply: {db_msgs:?}"
+        );
+
+        // Follow-up real Discord turn must see the injected exchange in history.
+        let followup = ChannelMessage {
+            id: "discord_999".to_string(),
+            sender: "1435641498736660562".to_string(),
+            reply_target: "1475106900046647477".to_string(),
+            content: "What did we just discuss?".to_string(),
+            channel: "discord".to_string(),
+            channel_alias: Some("main".to_string()),
+            explicitly_addressed: true,
+            conversation_scope: zeroclaw_api::channel::ChannelConversationScope::Sender,
+            ..Default::default()
+        };
+        tx.send(followup).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if discord_channel.sent.lock().await.len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("follow-up reply must be delivered");
+
+        let calls = provider.calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        let turn2_history = &calls[1];
+        assert!(
+            turn2_history
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains("Synthetic cron trigger")),
+            "second Discord turn must include injected prompt in history: {turn2_history:?}"
+        );
+        assert!(
+            turn2_history
+                .iter()
+                .any(|m| m.role == "assistant" && m.content == "reply-1"),
+            "second Discord turn must include injected assistant reply in history: {turn2_history:?}"
+        );
+
+        cancel.cancel();
+        let _ = dispatch_handle.await;
     }
 
     #[tokio::test]
